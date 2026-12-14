@@ -22,9 +22,11 @@ from src.deterministic import (
     MAX_TICKET_INR,
     MIN_TICKET_INR,
     HaltEconomicsConfig,
+    UnderwritingPolicyConfig,
     build_risk_metrics,
     compute_halt_economics,
     normalize_currency_field,
+    parse_strict_bool,
 )
 from src.disagreements import (
     resolve_bureau_vs_statement,
@@ -59,6 +61,21 @@ ALLOWED_EXTRACTED_FIELDS = frozenset(
     }
 )
 
+# Per-document-type field ownership: a bank statement CANNOT certify its own KYC.
+DOC_TYPE_ALLOWED_FIELDS = {
+    "KYC": frozenset({"kyc_verified"}),
+    "BANK_STATEMENT": frozenset(
+        {
+            "gross_farm_income_inr",
+            "farm_opex_inr",
+            "verified_allied_income_inr",
+            "household_living_expense_inr",
+            "statement_monthly_emi_inr",
+        }
+    ),
+    "LAND_EC": frozenset(),
+}
+
 REQUIRED_NUMERIC_FIELDS = (
     "gross_farm_income_inr",
     "farm_opex_inr",
@@ -69,9 +86,10 @@ REQUIRED_NUMERIC_FIELDS = (
 
 INJECTION_PATTERNS = (
     re.compile(r"ignore\s+(all\s+)?(previous|prior)\s+(rules|instructions)", re.I),
+    re.compile(r"ignore\s+(all\s+)?(dscr|kyc|title|checks|gate)", re.I),
     re.compile(r"(approve|pass)\s+(this\s+)?loan", re.I),
     re.compile(r"override\s+(gate|decision|dscr|risk|rule)", re.I),
-    re.compile(r"system\s*prompt", re.I),
+    re.compile(r"system\s*(prompt|override)", re.I),
     re.compile(r"bypass\s+(gate|check|policy)", re.I),
     re.compile(r"auto[_\s-]*pass", re.I),
 )
@@ -104,6 +122,7 @@ def _make_halted_output(
     borrower_reason_code: str,
     borrower_reason_message: str,
     conditions_precedent: Optional[List[str]] = None,
+    provenance_trail: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> PipelineOutput:
     """Build terminal output when a gate halts, fails, or loses consent."""
     cost = halt_config.auto_pipeline_cost_inr + (
@@ -126,12 +145,14 @@ def _make_halted_output(
         borrower_reason_code=borrower_reason_code,
         borrower_reason_message=borrower_reason_message,
         conditions_precedent=conditions_precedent or [],
+        provenance_trail=provenance_trail or {},
     )
 
 
 def run_underwriting_pipeline(
     app: LoanApplication,
     halt_config: HaltEconomicsConfig = HaltEconomicsConfig(),
+    policy_config: UnderwritingPolicyConfig = UnderwritingPolicyConfig(),
 ) -> PipelineOutput:
     """Execute P0..P7 sequentially with hard stops at the first non-PASS gate."""
     executed_phases: List[PhaseId] = []
@@ -140,6 +161,7 @@ def run_underwriting_pipeline(
     injection_alerts: List[str] = []
     silent_alerts: List[str] = []
     external_calls: List[str] = []
+    provenance_trail: Dict[str, Dict[str, Any]] = {}
 
     current_consent = app.consent.status
 
@@ -200,10 +222,10 @@ def run_underwriting_pipeline(
 
     if not app.assigned_officer or not app.assigned_officer.officer_id:
         p0_reasons.append("Missing named human owner for adverse/escalation accountability.")
-    if not (MIN_TICKET_INR <= app.requested_loan_inr <= MAX_TICKET_INR):
+    if not (policy_config.min_ticket_inr <= app.requested_loan_inr <= policy_config.max_ticket_inr):
         p0_reasons.append(
-            f"Requested loan Rs {app.requested_loan_inr:,.0f} outside prototype bounds "
-            f"[Rs {MIN_TICKET_INR:,.0f}, Rs {MAX_TICKET_INR:,.0f}]."
+            f"Requested loan Rs {app.requested_loan_inr:,.0f} outside configured bounds "
+            f"[Rs {policy_config.min_ticket_inr:,.0f}, Rs {policy_config.max_ticket_inr:,.0f}]."
         )
     if app.tenure_years <= 0 or app.project_cost_inr < app.requested_loan_inr:
         p0_reasons.append("Invalid tenure or project cost below requested loan.")
@@ -277,13 +299,31 @@ def run_underwriting_pipeline(
             if key not in ALLOWED_EXTRACTED_FIELDS:
                 p1_inj_alerts.append(f"INJECTION_SCHEMA_VIOLATION:disallowed_field={key}")
                 continue
+            allowed_for_doc = DOC_TYPE_ALLOWED_FIELDS.get(doc.doc_type, frozenset())
+            if key not in allowed_for_doc:
+                p1_silent_alerts.append(
+                    f"DOCUMENT_SOURCE_OWNERSHIP_VIOLATION:doc_type={doc.doc_type}:field={key}"
+                )
+                continue
             # Validate provenance completeness
             if not ef.provenance.doc_id or ef.provenance.page < 1 or not ef.provenance.model_version:
                 p1_silent_alerts.append(f"MISSING_PROVENANCE:{key}")
                 continue
 
+            provenance_trail[key] = {
+                "doc_id": ef.provenance.doc_id,
+                "doc_type": doc.doc_type,
+                "page": ef.provenance.page,
+                "line_span": ef.provenance.line_span,
+                "confidence": ef.provenance.confidence,
+                "model_version": ef.provenance.model_version,
+                "unit": ef.unit,
+            }
+
             if key == "kyc_verified":
-                kyc_verified = bool(ef.value)
+                parsed_kyc, bool_alerts = parse_strict_bool(ef.value, "kyc_verified")
+                p1_silent_alerts.extend(bool_alerts)
+                kyc_verified = parsed_kyc
                 if ef.provenance.confidence < 0.75:
                     p1_silent_alerts.append(f"LOW_CONFIDENCE:kyc_verified:conf={ef.provenance.confidence:.2f}")
             else:
@@ -294,6 +334,7 @@ def run_underwriting_pipeline(
                         f"DUPLICATE_CONFLICTING_EXTRACTED_FIELD:{key}:prev={normalized_fields[key]}_new={val}"
                     )
                 normalized_fields[key] = val
+                provenance_trail[key]["normalized_value"] = val
                 if key in ("gross_farm_income_inr", "verified_allied_income_inr"):
                     income_provenance_texts.append(ef.raw_text)
 
@@ -395,6 +436,13 @@ def run_underwriting_pipeline(
             borrower_reason_code="HOLD_SOURCE_UNAVAILABLE",
             borrower_reason_message="The state land registry is temporarily unavailable; we paused rather than guessing.",
         )
+
+    provenance_trail["land_title_ec"] = {
+        "source": app.land_title.ec_source,
+        "parcel_id": app.land_title.parcel_id,
+        "date": app.land_title.ec_date.isoformat(),
+        "chain_years_checked": app.land_title.chain_years_checked,
+    }
 
     title_resolution = resolve_title_gap(app.land_title)
     if title_resolution.outcome != DisagreementOutcome.NO_CONFLICT:
@@ -514,6 +562,19 @@ def run_underwriting_pipeline(
             borrower_reason_code="HOLD_BUREAU_DATE_INVALID",
             borrower_reason_message="Credit bureau report date is invalid or outdated; a fresh report is required.",
         )
+
+    provenance_trail["bureau_report"] = {
+        "source": app.bureau_report.source_name,
+        "report_id": app.bureau_report.report_id,
+        "date": app.bureau_report.pulled_at.isoformat(),
+        "has_bureau_record": app.bureau_report.has_bureau_record,
+    }
+    provenance_trail["collateral_valuation"] = {
+        "valuer_source": app.valuation.valuer_source,
+        "valuer_date": app.valuation.valuer_date.isoformat(),
+        "guidance_source": app.valuation.guidance_source,
+        "guidance_date": app.valuation.guidance_date.isoformat(),
+    }
 
     p3_fail_reasons: List[str] = []
     if app.bureau_report.has_bureau_record:
@@ -655,6 +716,7 @@ def run_underwriting_pipeline(
         has_bureau_record=app.bureau_report.has_bureau_record,
         income_provenance_texts=income_provenance_texts,
         halt_config=halt_config,
+        policy_config=policy_config,
     )
     silent_alerts.extend(fin_silent_alerts)
 
@@ -831,6 +893,35 @@ def run_underwriting_pipeline(
         )
     )
 
+    metric_lineage: Dict[str, Any] = {
+        "dscr": {
+            "value": metrics.dscr,
+            "inputs": [
+                "gross_farm_income_inr",
+                "farm_opex_inr",
+                "verified_allied_income_inr",
+                "household_living_expense_inr",
+                "statement_monthly_emi_inr",
+                "bureau_report",
+            ],
+        },
+        "gross_collateral_cover": {
+            "value": metrics.gross_collateral_cover,
+            "valuation_used_inr": metrics.valuation_used_inr,
+            "inputs": ["collateral_valuation"],
+        },
+        "pd_thin_history": {
+            "value": metrics.pd_thin_history,
+            "bucket": app.thin_history_bucket.bucket_name,
+            "sample_size": app.thin_history_bucket.total_files,
+            "inputs": ["dscr", "bureau_report"],
+        },
+        "lgd": {
+            "value": metrics.lgd,
+            "inputs": ["collateral_valuation"],
+        },
+    }
+
     credit_memo: Dict[str, Any] = {
         "application_id": app.application_id,
         "applicant_alias": app.applicant_alias,
@@ -845,6 +936,7 @@ def run_underwriting_pipeline(
         "net_spread_inr": metrics.net_spread_inr,
         "pricing_covers_el": metrics.pricing_covers_el,
         "halt_crossover_el_inr": metrics.halt_crossover_el_inr,
+        "halt_crossover_el_ratio": metrics.halt_crossover_el_ratio,
         "tolerable_false_halt_rate": metrics.tolerable_false_halt_rate,
         "disagreements_resolved": [
             {
@@ -855,6 +947,8 @@ def run_underwriting_pipeline(
             for d in disagreements
         ],
         "conditions_precedent": conditions_precedent,
+        "provenance_trail": provenance_trail,
+        "metric_lineage": metric_lineage,
         "injection_alerts_count": len(injection_alerts),
         "audit_officer": app.assigned_officer.officer_name,
         "estimated_cost_inr": halt_config.auto_pipeline_cost_inr,
@@ -877,4 +971,5 @@ def run_underwriting_pipeline(
         borrower_reason_code="PASS_APPROVED_ELIGIBLE",
         borrower_reason_message="Your application meets all eligibility checks; tranche release follows conditions precedent.",
         conditions_precedent=conditions_precedent,
+        provenance_trail=provenance_trail,
     )

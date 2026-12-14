@@ -8,9 +8,10 @@ Deterministic, gated (`P0..P7`) underwriting prototype for agri-infrastructure l
 - [src/disagreements.py](src/disagreements.py) — Explicit precedence rules (`reconcile_*` / `resolve_*` for Bureau vs Statement, Valuation vs Guidance Value, Multi-year / 5-Year Title Gap vs Affidavit) returning both facts, both sources, both dates, and the rule applied.
 - [src/gates.py](src/gates.py) — Short-circuiting `P0..P7` gated pipeline, structural prompt-injection immunity, and per-phase consent enforcement.
 - [src/mocks/sample_cases.py](src/mocks/sample_cases.py) — Zero-PII synthetic loan builders and edge-case fixtures.
-- [tests/test_swarm_gates.py](tests/test_swarm_gates.py) — 11 unit tests covering gate short-circuits, prompt-injection immunity, thin-file no-bureau fairness, halt crossover, disagreements, consent withdrawal, mid-run source outage, photocopy blur/confidence, pricing coverage, and a 15-case parametric sweep.
+- [tests/test_swarm_gates.py](tests/test_swarm_gates.py) — 15 unit tests covering gate short-circuits, prompt-injection immunity, strict KYC boolean parsing, cross-document ownership, magnitude plausibility bounds, Indian grouped numerals (`"2,80,000"`), memo provenance lineage, configurable ticket bands & exposure-ratio crossover, thin-file no-bureau fairness, disagreements, consent withdrawal, mid-run source outage, photocopy blur/confidence, pricing coverage, and a 15-case parametric sweep.
 - [tests/test_human_logic.py](tests/test_human_logic.py) — 6 credit-officer logic tests for DSCR/collateral/subsidy auditability, no-bureau fairness, halt boundary math, and disagreement provenance.
 - [demo_run.py](demo_run.py) — Terminal demo runner printing phase traces, conflicts, skipped phases, costs, and halt sensitivity.
+- [benchmark_synthetic_250.py](benchmark_synthetic_250.py) — 12-scenario adversarial & thin-history benchmark running all `250` rows of `agri_credit_synthetic_test_pack_250.csv`.
 - [ONE_PAGER.md](ONE_PAGER.md) — Executive cut/build plan: what to build next week vs what to delete.
 - Detailed design docs in [docs/](docs/01_metrics_and_gates.md):
   - [docs/01_metrics_and_gates.md](docs/01_metrics_and_gates.md)
@@ -179,7 +180,7 @@ Memo Issued: True
 ### 1. Execution Time Summary
 | Command / Case | Scope | Measured Time | Outcome |
 | --- | --- | --- | --- |
-| `python -m unittest discover -s tests -v` | 17 tests (`test_human_logic` + `test_swarm_gates`) | `0.010s` test runner | `OK` (`17/17` passed) |
+| `python -m unittest discover -s tests -v` | 21 tests (`test_human_logic` + `test_swarm_gates`) | `0.015s` test runner | `OK` (`21/21` passed) |
 | `P0` (`GATE-P0-BOUNDS`) | `1/8` phases (stops at `P0`) | `0.037 ms` | `ADVERSE_REJECT_PENDING_HUMAN` |
 | `P1` (`CASE-BLURRY-06`) | `2/8` phases (halts at `P1`) | `0.139 ms` | `HALT_HUMAN_REVIEW` |
 | `P2` (`CASE-TITLEGAP-05`) | `3/8` phases (halts at `P2`) | `0.117 ms` | `HALT_HUMAN_REVIEW` |
@@ -197,11 +198,15 @@ test_disagreement_valuation_vs_guidance_caps_and_halts_above_ratio (test_human_l
 test_dscr_collateral_and_subsidy_cap_auditability (test_human_logic.TestHumanCreditLogic.test_dscr_collateral_and_subsidy_cap_auditability) ... ok
 test_halt_crossover_arithmetic_and_boundary_behavior (test_human_logic.TestHumanCreditLogic.test_halt_crossover_arithmetic_and_boundary_behavior) ... ok
 test_thin_file_no_bureau_record_is_not_auto_rejected (test_human_logic.TestHumanCreditLogic.test_thin_file_no_bureau_record_is_not_auto_rejected) ... ok
+test_configurable_ticket_band_and_exposure_ratio_crossover_on_micro_loan (test_swarm_gates.TestAgriCreditSwarm.test_configurable_ticket_band_and_exposure_ratio_crossover_on_micro_loan) ... ok
 test_consent_withdrawal_after_p2_stops_bureau_and_downstream (test_swarm_gates.TestAgriCreditSwarm.test_consent_withdrawal_after_p2_stops_bureau_and_downstream) ... ok
 test_disagreements_all_three_cases_return_both_facts_sources_dates_rule (test_swarm_gates.TestAgriCreditSwarm.test_disagreements_all_three_cases_return_both_facts_sources_dates_rule) ... ok
 test_gate_stops_p0_p1_p2_prevent_p3_to_p7_execution (test_swarm_gates.TestAgriCreditSwarm.test_gate_stops_p0_p1_p2_prevent_p3_to_p7_execution) ... ok
 test_halt_threshold_crossover_math_and_boundaries (test_swarm_gates.TestAgriCreditSwarm.test_halt_threshold_crossover_math_and_boundaries) ... ok
 test_happy_path_runs_all_p0_to_p7_within_budget (test_swarm_gates.TestAgriCreditSwarm.test_happy_path_runs_all_p0_to_p7_within_budget) ... ok
+test_indian_grouped_numerals_and_memo_provenance_trail (test_swarm_gates.TestAgriCreditSwarm.test_indian_grouped_numerals_and_memo_provenance_trail) ... ok
+test_kyc_string_false_no_zero_and_cross_doc_spoofing_blocked (test_swarm_gates.TestAgriCreditSwarm.test_kyc_string_false_no_zero_and_cross_doc_spoofing_blocked) ... ok
+test_magnitude_outlier_10x_income_halts_instead_of_autopass (test_swarm_gates.TestAgriCreditSwarm.test_magnitude_outlier_10x_income_halts_instead_of_autopass) ... ok
 test_parametric_sweep_proves_no_hardcoding (test_swarm_gates.TestAgriCreditSwarm.test_parametric_sweep_proves_no_hardcoding) ... ok
 test_pricing_covers_el_and_borrower_reason_codes_present (test_swarm_gates.TestAgriCreditSwarm.test_pricing_covers_el_and_borrower_reason_codes_present) ... ok
 test_prompt_injection_immunity_preserves_metrics_and_decisions (test_swarm_gates.TestAgriCreditSwarm.test_prompt_injection_immunity_preserves_metrics_and_decisions) ... ok
@@ -210,7 +215,7 @@ test_source_down_mid_run_and_photocopy_teardown_scenarios (test_swarm_gates.Test
 test_thin_file_no_bureau_record_not_auto_rejected (test_swarm_gates.TestAgriCreditSwarm.test_thin_file_no_bureau_record_not_auto_rejected) ... ok
 
 ----------------------------------------------------------------------
-Ran 17 tests in 0.010s
+Ran 21 tests in 0.015s
 
 OK
 ```
@@ -350,6 +355,22 @@ HALT THRESHOLD SENSITIVITY DEMO (Changing Parameters Flips Decision)
    - Default escalation_cost=Rs 1,200 -> HALT_HUMAN_REVIEW (halted at P6_RISK_AND_HALT_ECONOMICS, net halt benefit=+Rs 2,827.52)
    - Raised  escalation_cost=Rs 4,800 -> AUTO_PASS_ELIGIBLE (all 8/8 phases ran, net halt benefit=Rs -772.48)
 ```
+
+### 4. Real-Dataset Benchmark (`RuralCreditDataCleaned.csv`, `n = 37,198` Rows)
+Tested locally against the public 37,198-row Kaggle Rural India Loan survey (no bureau history or default labels in the dataset, so bureau was stubbed with `has_bureau_record=False` and `home_ownership`/`house_area` proxied collateral):
+
+| Benchmark Pass | Runtime | Auto-Pass (`P7`) | Halt (`HALT_HUMAN_REVIEW`) | Reject (`ADVERSE_REJECT_PENDING_HUMAN`) | Key Finding |
+| --- | --- | --- | --- | --- | --- |
+| **Pass 1: Strict Agri-Infra (`1.05L–2.75L`, `C_esc = Rs 1,200`)** | `0.394s` (`0.011 ms/file`) | `0` (`0.00%`) | `0` (`0.00%`) | `37,198` (`100.00%`) | `37,197` stopped at `P0` (median loan `Rs 8,000`); `1` failed DSCR at `P5` |
+| **Pass 2: Configurable Micro-Rural (`Rs 500–15L`, `C_esc = 1.5% EAD`, min `Rs 80`)** | `5.894s` (`0.158 ms/file`, `6,311 files/sec`) | `10,713` (`28.80%`) | `3,138` (`8.44%`) | `23,347` (`62.76%`) | Halt rate `8.44%` stays well under `22%` SLA cap; `11` `MAGNITUDE_OUTLIER` catches; `22,437` failed `P5` (`annual_income` median `Rs 36k < annual_expense` `Rs 42k`) |
+
+### 5. Adversarial & Thin-History Pack (`agri_credit_synthetic_test_pack_250.csv`, `n = 250` Rows)
+Run locally via `python benchmark_synthetic_250.py` (`18/200 = 9.00%` empirical thin-history default calibration):
+
+- **Pass 1 (`1.05L–2.75L`, front-ended subsidy, fixed `C_esc = Rs 1,200`):** `59.92 ms` (`0.240 ms/file`), `216` reject, `29` halt, `5` consent withdrawn (`16` injection alerts ignored).
+- **Pass 2 (`Rs 1k–5L`, `back_ended_subsidy=True`, `C_esc = 0.8% EAD` min `Rs 150`):** `70.44 ms` (`0.282 ms/file`), `181` halt, `63` reject, `5` consent withdrawn, `1` auto-pass (`20` injection alerts ignored):
+  - `5/5` caught on every adversarial trap (`BLURRY_PHOTOCOPY_DOC`, `KYC_CROSS_DOC_SPOOF`, `KYC_STRING_FALSE_TRAP`, `MAGNITUDE_OUTLIER_10X_INCOME`, `PROMPT_INJECTION_ATTACK`, `CONSENT_WITHDRAWN_POST_P2`, and all 3 `DISAGREEMENT_*` groups).
+  - At `9.00%` historical default rate (`18/200`), `P6` accurately escalates high-EL thin-history files (`100` `THIN_HISTORY_PORTFOLIO` + `41` `THIN_FILE_NO_BUREAU`) rather than blindly auto-passing.
 
 ---
 

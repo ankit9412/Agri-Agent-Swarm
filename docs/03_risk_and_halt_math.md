@@ -51,5 +51,8 @@ With only `~200` historical loan files (~15 defaults at 7.5% base rate), complex
 2. **Clear Adverse Reject ($\text{EL} \ge 0.09 \cdot \text{EAD}$ or `!pricing_covers_el`):** Halting adds `Rs 1,200` on top of a loan that should go straight to `ADVERSE_REJECT_PENDING_HUMAN`.
 3. **Time-Sensitive Harvest/Sowing Windows:** Escalation delay past sowing/irrigation timing causes crop/livelihood loss and borrower churn (`C_churn = Rs 600`) exceeding marginal risk.
 
-### Tolerable False-Halt Rate ($r_{\text{fh}}$)
+### Tolerable False-Halt Rate ($r_{\text{fh}}$) & Exposure-Ratio Crossover
 Tightest of Budget (`3.67`), SLA queue capacity (`0.22 - 0.12 = 0.10`), and EV breakeven (`0.12 * 1500 / 1800 = 0.10`): **$\le 10.0\%$**.
+
+- **Fixed vs Exposure-Proportional Crossover:** With fixed `C_esc = Rs 1,200` (`crossover = Rs 1,714.29`), `halt_crossover_el_ratio` is `1.14%` at `Rs 1.50L` vs `21.4%` at `Rs 8,000`. Setting `HaltEconomicsConfig(escalation_cost_pct_of_ead=0.015, min_escalation_cost_inr=100.0)` scales triage cost smoothly across ticket sizes.
+- **Honest Limit When Bureau & Defaults Are Both Absent:** On a dataset with zero bureau history and zero observed defaults (e.g., 40k-row rural survey), PD genuinely collapses to the `~7.5%–9.0%` portfolio shrinkage prior (`EL ~ Rs 8,708` unsecured at `Rs 1.50L`). Artificially lowering PD `< 2.7%` without a repayment proxy would misprice risk; reducing the ~37% halt rate requires Account Aggregator / dairy-coop cashflow repayment history rather than lowering the cutoff blindly.

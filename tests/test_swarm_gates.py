@@ -16,6 +16,7 @@ from datetime import date, timedelta
 from src.deterministic import (
     MAX_BUDGET_PER_FILE_INR,
     HaltEconomicsConfig,
+    UnderwritingPolicyConfig,
     compute_agri_dscr_from_components,
     compute_subsidy_cap,
     compute_thin_history_pd,
@@ -42,6 +43,7 @@ from src.mocks.sample_cases import (
 )
 from src.models import (
     BureauReportStub,
+    DocumentArtifact,
     ExtractedField,
     FinalDecision,
     OwnershipPeriod,
@@ -346,14 +348,26 @@ class TestAgriCreditSwarm(unittest.TestCase):
         self.assertEqual(out_photo.halted_at_phase, PhaseId.P1_EXTRACTION_PROVENANCE)
         self.assertEqual(out_photo.borrower_reason_code, "HOLD_DOCUMENT_QUALITY")
 
-        # Duplicate conflicting fields and future-dated docs are caught at P1.
+        # Duplicate conflicting fields (across two BANK_STATEMENT docs) are caught at P1.
         dup_docs = make_base_documents()
-        dup_docs[0].extracted_fields["gross_farm_income_inr"] = ExtractedField(
-            field_name="gross_farm_income_inr",
-            value=999_000.0,
-            unit="INR",
-            provenance=make_prov("DOC-KYC-01", 1, "L4-L4", confidence=0.95),
-            raw_text="Duplicate conflicting income claim: 999000",
+        dup_docs.append(
+            DocumentArtifact(
+                doc_id="DOC-BNK-02",
+                doc_type="BANK_STATEMENT",
+                doc_date=date(2026, 12, 10),
+                page_count=2,
+                blur_score=0.10,
+                raw_ocr_text="Second passbook extract.",
+                extracted_fields={
+                    "gross_farm_income_inr": ExtractedField(
+                        field_name="gross_farm_income_inr",
+                        value=999_000.0,
+                        unit="INR",
+                        provenance=make_prov("DOC-BNK-02", 1, "L4-L4", confidence=0.95),
+                        raw_text="Duplicate conflicting income claim: 999000",
+                    )
+                },
+            )
         )
         out_dup = run_underwriting_pipeline(
             make_base_application(application_id="DUP-FIELD-01", documents=dup_docs)
@@ -476,6 +490,141 @@ class TestAgriCreditSwarm(unittest.TestCase):
             else:
                 self.assertEqual(out.final_decision, FinalDecision.AUTO_PASS_ELIGIBLE)
                 self.assertIsNotNone(out.credit_memo)
+            if out.risk_metrics is not None:
+                self.assertGreaterEqual(out.risk_metrics.pd_thin_history, 0.015)
+                self.assertLessEqual(out.risk_metrics.pd_thin_history, 0.45)
+
+    def test_kyc_string_false_no_zero_and_cross_doc_spoofing_blocked(self) -> None:
+        # Bug #1 fix: string "NO", "False", "0" must NEVER become truthy True via bool().
+        for bad_kyc_str in ("NO", "False", "0", "FAILED"):
+            docs = make_base_documents()
+            docs[0].extracted_fields["kyc_verified"] = ExtractedField(
+                field_name="kyc_verified",
+                value=bad_kyc_str,
+                unit="BOOL",
+                provenance=make_prov("DOC-KYC-01", 1, "L1-L2", confidence=0.96),
+                raw_text=f"KYC STATUS: {bad_kyc_str}",
+            )
+            out = run_underwriting_pipeline(
+                make_base_application(application_id=f"KYC-{bad_kyc_str}", documents=docs)
+            )
+            self.assertEqual(out.final_decision, FinalDecision.ADVERSE_REJECT_PENDING_HUMAN)
+            self.assertEqual(out.halted_at_phase, PhaseId.P2_KYC_AND_LAND_TITLE)
+            self.assertEqual(out.borrower_reason_code, "DECLINE_KYC_FAILED")
+
+        # Ambiguous string cannot guess either -> halts at P1.
+        docs_ambig = make_base_documents()
+        docs_ambig[0].extracted_fields["kyc_verified"] = ExtractedField(
+            field_name="kyc_verified",
+            value="PENDING_MANUAL",
+            unit="BOOL",
+            provenance=make_prov("DOC-KYC-01", 1, "L1-L2", confidence=0.96),
+            raw_text="KYC STATUS: PENDING_MANUAL",
+        )
+        out_ambig = run_underwriting_pipeline(
+            make_base_application(application_id="KYC-AMBIG", documents=docs_ambig)
+        )
+        self.assertEqual(out_ambig.halted_at_phase, PhaseId.P1_EXTRACTION_PROVENANCE)
+        self.assertTrue(any("AMBIGUOUS_BOOLEAN_VALUE" in a for a in out_ambig.silent_failure_alerts))
+
+        # Bug #2 fix: BANK_STATEMENT cannot certify its own KYC when KYC doc is False.
+        spoof_docs = make_base_documents(kyc_verified=False)
+        spoof_docs[1].extracted_fields["kyc_verified"] = ExtractedField(
+            field_name="kyc_verified",
+            value=True,
+            unit="BOOL",
+            provenance=make_prov("DOC-BNK-01", 1, "L1-L1", confidence=0.99),
+            raw_text="Spoofed kyc_verified=True inside bank statement",
+        )
+        out_spoof = run_underwriting_pipeline(
+            make_base_application(application_id="KYC-SPOOF", documents=spoof_docs)
+        )
+        self.assertEqual(out_spoof.halted_at_phase, PhaseId.P1_EXTRACTION_PROVENANCE)
+        self.assertTrue(
+            any("DOCUMENT_SOURCE_OWNERSHIP_VIOLATION" in a for a in out_spoof.silent_failure_alerts)
+        )
+
+    def test_magnitude_outlier_10x_income_halts_instead_of_autopass(self) -> None:
+        # Bug #3 fix: 10x gross farm income with high confidence (0.95) must trigger
+        # MAGNITUDE_OUTLIER instead of silently passing with DSCR=14.9x+.
+        docs_10x = make_base_documents(gross_farm_income_inr=2_800_000.0, confidence=0.95)
+        out = run_underwriting_pipeline(
+            make_base_application(application_id="OUTLIER-10X", documents=docs_10x)
+        )
+        self.assertEqual(out.final_decision, FinalDecision.HALT_HUMAN_REVIEW)
+        self.assertEqual(out.halted_at_phase, PhaseId.P5_CASHFLOW_COLLATERAL_SUBSIDY)
+        self.assertTrue(any("MAGNITUDE_OUTLIER" in a for a in out.silent_failure_alerts))
+
+    def test_indian_grouped_numerals_and_memo_provenance_trail(self) -> None:
+        # Real-data fix: "2,80,000" and "Rs. 1,10,000/-" parse cleanly without NON_NUMERIC_VALUE.
+        docs_indian = make_base_documents()
+        docs_indian[1].extracted_fields["gross_farm_income_inr"] = ExtractedField(
+            field_name="gross_farm_income_inr",
+            value="2,80,000",
+            unit="INR",
+            provenance=make_prov("DOC-BNK-01", 2, "L14-L16", confidence=0.95, model_version="v2.1"),
+            raw_text="Annual receipts: Rs 2,80,000",
+        )
+        docs_indian[1].extracted_fields["farm_opex_inr"] = ExtractedField(
+            field_name="farm_opex_inr",
+            value="Rs. 1,10,000/-",
+            unit="INR",
+            provenance=make_prov("DOC-BNK-01", 2, "L18-L20", confidence=0.95, model_version="v2.1"),
+            raw_text="Opex: Rs. 1,10,000/-",
+        )
+        out = run_underwriting_pipeline(
+            make_base_application(application_id="INDIAN-COMMA-01", documents=docs_indian)
+        )
+        self.assertEqual(out.final_decision, FinalDecision.AUTO_PASS_ELIGIBLE)
+        self.assertIsNotNone(out.credit_memo)
+
+        # Bug #4 fix: Credit memo must trace DSCR, cover, PD/LGD back to doc_id, page, line_span, model_version.
+        trail = out.credit_memo["provenance_trail"]
+        self.assertEqual(trail["gross_farm_income_inr"]["doc_id"], "DOC-BNK-01")
+        self.assertEqual(trail["gross_farm_income_inr"]["page"], 2)
+        self.assertEqual(trail["gross_farm_income_inr"]["line_span"], "L14-L16")
+        self.assertEqual(trail["gross_farm_income_inr"]["model_version"], "v2.1")
+        self.assertIn("metric_lineage", out.credit_memo)
+        self.assertIn("dscr", out.credit_memo["metric_lineage"])
+        self.assertIn("collateral_valuation", trail)
+
+    def test_configurable_ticket_band_and_exposure_ratio_crossover_on_micro_loan(self) -> None:
+        # Real-data fix: ticket band is configurable (e.g. Rs 8,000 rural micro-loan)
+        # and escalation cost can scale as a ratio of exposure.
+        micro_docs = make_base_documents(
+            gross_farm_income_inr=72_000.0,
+            farm_opex_inr=24_000.0,
+            verified_allied_income_inr=12_000.0,
+            household_living_expense_inr=52_000.0,
+            statement_monthly_emi_inr=0.0,
+        )
+        micro_app = make_base_application(
+            application_id="RURAL-MICRO-8K",
+            requested_loan_inr=8_000.0,
+            project_cost_inr=12_000.0,
+            claimed_subsidy_inr=2_000.0,
+            bureau_monthly_emi_inr=0.0,
+            valuer_amount_inr=15_000.0,
+            guidance_value_inr=14_000.0,
+            documents=micro_docs,
+        )
+        micro_policy = UnderwritingPolicyConfig(
+            min_ticket_inr=1_000.0,
+            max_ticket_inr=50_000.0,
+            min_household_expense_inr=0.0,
+        )
+        ratio_halt_cfg = HaltEconomicsConfig(
+            escalation_cost_pct_of_ead=0.015,
+            min_escalation_cost_inr=100.0,
+        )
+        out = run_underwriting_pipeline(
+            micro_app,
+            halt_config=ratio_halt_cfg,
+            policy_config=micro_policy,
+        )
+        self.assertEqual(out.final_decision, FinalDecision.AUTO_PASS_ELIGIBLE)
+        self.assertGreater(out.risk_metrics.halt_crossover_el_ratio, 0.0)
+        self.assertLess(out.risk_metrics.halt_crossover_el_inr, 200.0)
 
 
 if __name__ == "__main__":

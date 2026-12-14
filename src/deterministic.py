@@ -10,8 +10,9 @@ Written the way a careful agri credit officer thinks:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.models import ExtractedField, RiskMetrics, ThinHistoryBucket
 
@@ -36,6 +37,8 @@ class HaltEconomicsConfig:
     """Explicit parameters governing pipeline halt economics & false-halt tolerance."""
 
     escalation_cost_inr: float = 1_200.0
+    escalation_cost_pct_of_ead: Optional[float] = None  # e.g. 0.008 scales review cost with exposure
+    min_escalation_cost_inr: float = 150.0
     human_catch_rate: float = 0.70
     auto_pipeline_cost_inr: float = AUTO_PIPELINE_COST_INR
     max_budget_per_file_inr: float = MAX_BUDGET_PER_FILE_INR
@@ -44,6 +47,28 @@ class HaltEconomicsConfig:
     churn_cost_on_false_halt_inr: float = 600.0
     net_performing_margin_rate: float = 0.09
     assumed_true_halt_avg_net_gain_inr: float = 1_500.0
+
+    def effective_escalation_cost(self, ead_inr: float) -> float:
+        """Return fixed review cost or exposure-proportional cost when configured."""
+        if self.escalation_cost_pct_of_ead is not None:
+            return round(
+                max(self.min_escalation_cost_inr, ead_inr * self.escalation_cost_pct_of_ead),
+                2,
+            )
+        return self.escalation_cost_inr
+
+
+@dataclass(frozen=True)
+class UnderwritingPolicyConfig:
+    """Configurable ticket and magnitude plausibility bounds (no hardcoded gate traps)."""
+
+    min_ticket_inr: float = MIN_TICKET_INR
+    max_ticket_inr: float = MAX_TICKET_INR
+    max_gross_farm_income_inr: float = 1_200_000.0
+    max_income_to_loan_ratio: float = 8.0
+    max_dscr_plausibility: float = 6.0
+    min_household_expense_inr: float = 12_000.0
+    back_ended_subsidy: bool = False  # True for NABARD/AIF back-ended subsidy reserve schemes
 
 
 # ---------------------------------------------------------------------------
@@ -332,8 +357,53 @@ def evaluate_halt_threshold(
 # ---------------------------------------------------------------------------
 
 
+_TRUE_STRINGS = frozenset({"true", "yes", "y", "verified", "pass", "1"})
+_FALSE_STRINGS = frozenset({"false", "no", "n", "unverified", "fail", "failed", "0"})
+
+_PLAIN_NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_WESTERN_GROUPED_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_INDIAN_GROUPED_RE = re.compile(r"^[+-]?\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?$")
+
+
+def parse_strict_bool(value: Any, field_name: str) -> Tuple[bool, List[str]]:
+    """Strictly parse boolean OCR outputs so strings like 'NO' or 'False' are NEVER truthy."""
+    if isinstance(value, bool):
+        return value, []
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return value == 1, []
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in _TRUE_STRINGS:
+            return True, []
+        if cleaned in _FALSE_STRINGS:
+            return False, []
+    return False, [f"AMBIGUOUS_BOOLEAN_VALUE:{field_name}:value={value!r}"]
+
+
+def parse_currency_amount(raw_value: Any) -> float:
+    """Parse numeric or Indian/Western grouped currency strings (e.g., '2,80,000')."""
+    if isinstance(raw_value, bool):
+        raise ValueError(f"Boolean is not a currency amount: {raw_value!r}")
+    if isinstance(raw_value, (int, float)):
+        return float(raw_value)
+    if not isinstance(raw_value, str):
+        raise ValueError(f"Unsupported currency type: {type(raw_value).__name__}")
+
+    cleaned = raw_value.strip()
+    cleaned = re.sub(r"^(?:rs\.?|inr|₹)\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"/-$", "", cleaned).strip()
+
+    if (
+        _PLAIN_NUMBER_RE.match(cleaned)
+        or _WESTERN_GROUPED_RE.match(cleaned)
+        or _INDIAN_GROUPED_RE.match(cleaned)
+    ):
+        return float(cleaned.replace(",", ""))
+    raise ValueError(f"Malformed currency string: {raw_value!r}")
+
+
 def normalize_currency_field(field: ExtractedField) -> Tuple[float, List[str]]:
-    """Normalize INR/LAKH units and detect silent unit/confidence failures."""
+    """Normalize INR/LAKH units (including Indian comma grouping) and detect silent failures."""
     alerts: List[str] = []
     if field.provenance.confidence < MIN_FIELD_CONFIDENCE:
         alerts.append(
@@ -342,7 +412,7 @@ def normalize_currency_field(field: ExtractedField) -> Tuple[float, List[str]]:
         )
 
     try:
-        numeric_val = float(field.value)
+        numeric_val = parse_currency_amount(field.value)
     except (TypeError, ValueError):
         alerts.append(f"NON_NUMERIC_VALUE:{field.field_name}:value={field.value!r}")
         return 0.0, alerts
@@ -392,6 +462,7 @@ def compute_subsidy_cap(
     scheme_cap_pct: float,
     scheme_cap_abs_inr: float,
     min_borrower_margin_pct: float = 0.10,
+    back_ended_subsidy: bool = False,
 ) -> Tuple[float, float]:
     """Compute capped subsidy and post-margin eligible loan ceiling."""
     sub_res = apply_subsidy_cap(
@@ -402,7 +473,11 @@ def compute_subsidy_cap(
     )
     capped_subsidy = float(sub_res["eligible_subsidy"])
     min_margin = project_cost_inr * min_borrower_margin_pct
-    max_fundable_loan = max(0.0, project_cost_inr - min_margin - capped_subsidy)
+    if back_ended_subsidy:
+        # Back-ended subsidy sits in reserve; term loan funds up to (project_cost - margin).
+        max_fundable_loan = max(0.0, project_cost_inr - min_margin)
+    else:
+        max_fundable_loan = max(0.0, project_cost_inr - min_margin - capped_subsidy)
     eligible_loan = min(requested_loan_inr, max_fundable_loan)
     return round(capped_subsidy, 2), round(eligible_loan, 2)
 
@@ -539,19 +614,56 @@ def compute_pricing_coverage(
     }
 
 
+def check_financial_plausibility(
+    gross_farm_income_inr: float,
+    farm_opex_inr: float,
+    household_living_expense_inr: float,
+    requested_loan_inr: float,
+    dscr: float,
+    policy: UnderwritingPolicyConfig = UnderwritingPolicyConfig(),
+) -> List[str]:
+    """Catch silent magnitude outliers (e.g., 10x income OCR digit injection)."""
+    alerts: List[str] = []
+    if gross_farm_income_inr > policy.max_gross_farm_income_inr:
+        alerts.append(
+            f"MAGNITUDE_OUTLIER:gross_farm_income_inr={gross_farm_income_inr:,.0f}"
+            f">max={policy.max_gross_farm_income_inr:,.0f}"
+        )
+    income_ref_loan = max(requested_loan_inr, 100_000.0)
+    if gross_farm_income_inr > income_ref_loan * policy.max_income_to_loan_ratio:
+        alerts.append(
+            f"MAGNITUDE_OUTLIER:income_to_loan_ratio={gross_farm_income_inr / income_ref_loan:.2f}x"
+            f">max={policy.max_income_to_loan_ratio:.1f}x"
+        )
+    if dscr > policy.max_dscr_plausibility:
+        alerts.append(
+            f"MAGNITUDE_OUTLIER:dscr={dscr:.2f}x>plausibility_max={policy.max_dscr_plausibility:.1f}x"
+        )
+    if farm_opex_inr > 2.0 * max(1.0, gross_farm_income_inr):
+        alerts.append("MAGNITUDE_OUTLIER:farm_opex_exceeds_2x_gross_income")
+    if household_living_expense_inr < policy.min_household_expense_inr and requested_loan_inr >= 50_000.0:
+        alerts.append(
+            f"MAGNITUDE_OUTLIER:household_expense={household_living_expense_inr:,.0f}"
+            f"<min={policy.min_household_expense_inr:,.0f}"
+        )
+    return alerts
+
+
 def compute_halt_economics(
     pd: float,
     lgd: float,
     ead_inr: float,
     config: HaltEconomicsConfig = HaltEconomicsConfig(),
 ) -> Dict[str, object]:
-    """Derive halt crossover, net benefit, bad-halt zone, and tolerable false-halt rate."""
+    """Derive halt crossover (INR & exposure ratio), net benefit, and false-halt rate."""
     el_inr = pd * lgd * ead_inr
-    crossover_el = config.escalation_cost_inr / config.human_catch_rate
+    esc_cost = config.effective_escalation_cost(ead_inr)
+    crossover_el = esc_cost / config.human_catch_rate
+    crossover_el_ratio = crossover_el / max(1.0, ead_inr)
     denom = config.human_catch_rate * max(1e-6, lgd * ead_inr)
-    crossover_pd = min(1.0, config.escalation_cost_inr / denom)
+    crossover_pd = min(1.0, esc_cost / denom)
 
-    halt_net_benefit = (config.human_catch_rate * el_inr) - config.escalation_cost_inr
+    halt_net_benefit = (config.human_catch_rate * el_inr) - esc_cost
     reject_el_cutoff = config.net_performing_margin_rate * ead_inr
 
     below_crossover = halt_net_benefit <= 0.0
@@ -560,12 +672,12 @@ def compute_halt_economics(
 
     budget_headroom_halts = (
         config.max_budget_per_file_inr - config.auto_pipeline_cost_inr
-    ) / config.escalation_cost_inr
+    ) / max(1.0, esc_cost)
     r_fh_budget = budget_headroom_halts - config.expected_true_halt_rate
     r_fh_sla = config.sla_max_total_halt_rate - config.expected_true_halt_rate
     r_fh_value = (
         config.expected_true_halt_rate * config.assumed_true_halt_avg_net_gain_inr
-    ) / (config.escalation_cost_inr + config.churn_cost_on_false_halt_inr)
+    ) / (esc_cost + config.churn_cost_on_false_halt_inr)
     tolerable_false_halt_rate = max(0.0, min(r_fh_budget, r_fh_sla, r_fh_value))
 
     if clear_reject_zone:
@@ -577,7 +689,9 @@ def compute_halt_economics(
 
     return {
         "expected_loss_inr": round(el_inr, 2),
+        "effective_escalation_cost_inr": round(esc_cost, 2),
         "halt_crossover_el_inr": round(crossover_el, 2),
+        "halt_crossover_el_ratio": round(crossover_el_ratio, 6),
         "halt_crossover_pd": round(crossover_pd, 4),
         "halt_net_benefit_inr": round(halt_net_benefit, 2),
         "reject_el_cutoff_inr": round(reject_el_cutoff, 2),
@@ -609,6 +723,7 @@ def build_risk_metrics(
     has_bureau_record: bool = True,
     income_provenance_texts: List[str] | None = None,
     halt_config: HaltEconomicsConfig = HaltEconomicsConfig(),
+    policy_config: UnderwritingPolicyConfig = UnderwritingPolicyConfig(),
 ) -> Tuple[RiskMetrics, List[str]]:
     """Compute the full deterministic RiskMetrics snapshot and silent-failure alerts."""
     capped_subsidy, eligible_loan = compute_subsidy_cap(
@@ -617,6 +732,7 @@ def build_risk_metrics(
         claimed_subsidy_inr=claimed_subsidy_inr,
         scheme_cap_pct=scheme_cap_pct,
         scheme_cap_abs_inr=scheme_cap_abs_inr,
+        back_ended_subsidy=policy_config.back_ended_subsidy,
     )
     proposed_annual_emi = compute_annual_emi(
         principal_inr=requested_loan_inr,
@@ -633,6 +749,15 @@ def build_risk_metrics(
         claimed_subsidy_inr=claimed_subsidy_inr,
         income_provenance_texts=income_provenance_texts,
     )
+    plausibility_alerts = check_financial_plausibility(
+        gross_farm_income_inr=gross_farm_income_inr,
+        farm_opex_inr=farm_opex_inr,
+        household_living_expense_inr=household_living_expense_inr,
+        requested_loan_inr=requested_loan_inr,
+        dscr=dscr,
+        policy=policy_config,
+    )
+    all_alerts = dscr_alerts + plausibility_alerts
     gross_cover, net_cover = compute_collateral_cover_with_subsidy(
         valuation_used_inr=valuation_used_inr,
         loan_amount_inr=requested_loan_inr,
@@ -669,6 +794,7 @@ def build_risk_metrics(
         ead_inr=round(ead_inr, 2),
         expected_loss_inr=float(econ["expected_loss_inr"]),
         halt_crossover_el_inr=float(econ["halt_crossover_el_inr"]),
+        halt_crossover_el_ratio=float(econ["halt_crossover_el_ratio"]),
         halt_crossover_pd=float(econ["halt_crossover_pd"]),
         halt_net_benefit_inr=float(econ["halt_net_benefit_inr"]),
         halt_worse_than_deciding=bool(econ["halt_worse_than_deciding"]),
@@ -676,4 +802,4 @@ def build_risk_metrics(
         net_spread_inr=float(pricing["net_spread_inr"]),
         pricing_covers_el=bool(pricing["pricing_covers_el"]),
     )
-    return metrics, dscr_alerts
+    return metrics, all_alerts

@@ -20,3 +20,6 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# External large datasets (download Kaggle RuralCreditDataCleaned.csv locally)
+*.csv

@@ -249,6 +249,7 @@ class RiskMetrics:
     halt_net_benefit_inr: float
     halt_worse_than_deciding: bool
     tolerable_false_halt_rate: float
+    halt_crossover_el_ratio: float = 0.0
     net_spread_inr: float = 0.0
     pricing_covers_el: bool = True
 
@@ -322,3 +323,4 @@ class PipelineOutput:
     borrower_reason_code: str = "PENDING"
     borrower_reason_message: str = ""
     conditions_precedent: List[str] = field(default_factory=list)
+    provenance_trail: Dict[str, Dict[str, Any]] = field(default_factory=dict)
